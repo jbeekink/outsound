@@ -5,6 +5,10 @@ works on any PipeWire desktop (CachyOS/KDE) without anything else running.
 
 The buffer is the raop.latency.ms rule in
 ~/.config/pipewire/pipewire.conf.d/raop-discover.conf; changing it restarts PipeWire.
+
+  outsound          the window (or, if a tray copy runs, opens that one)
+  outsound --tray   an icon in the top bar / tray; a click drops the window down
+  outsound --tray --show   the same, with the window open (the menu entry uses this)
 """
 import json
 import os
@@ -18,10 +22,12 @@ import threading
 import time
 import urllib.request
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtCore import QEvent, Qt, QTimer
+from PyQt6.QtGui import QAction, QCursor, QFont, QGuiApplication, QIcon
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QGroupBox, QHBoxLayout,
-                             QLabel, QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget)
+                             QLabel, QMenu, QMessageBox, QPushButton, QSlider, QSystemTrayIcon,
+                             QVBoxLayout, QWidget)
 
 CONF = os.path.expanduser("~/.config/pipewire/pipewire.conf.d/raop-discover.conf")
 CONF_TEMPLATE = """\
@@ -37,14 +43,21 @@ context.modules = [
         args = {
             stream.rules = [
                 {   matches = [ { raop.hostname = "~Sonos.*" } ]
-                    actions = { create-stream = { raop.latency.ms = %d } }
+                    actions = { create-stream = {
+                        raop.latency.ms = %d
+                        # Clock: PipeWire's system timer, never a mic or speaker that happens
+                        # to run (a driver switch makes the timestamps jump, Sonos goes quiet).
+                        stream.props = { node.group = "pipewire.dummy" }
+                    } }
                 }
             ]
         }
     }
 ]
 """
-BUFFERS_MS = [1500, 2000, 3000, 4000, 5000]
+BUFFERS_MS = [500, 750, 1000, 1500, 2000, 3000, 4000, 5000]
+# raop-sink adds a fixed 250 ms (RAOP_LATENCY_MS) to the buffer: what you hear is the sum.
+RAOP_EXTRA_MS = 250
 DEFAULT_BUFFER_MS = 3000
 LATENCY_RE = re.compile(r"raop\.latency\.ms\s*=\s*(\d+)")
 ENV = dict(os.environ, LC_ALL="C")
@@ -61,6 +74,10 @@ def tr(cs, en):
 def seconds(ms):
     text = f"{ms / 1000:g} s"
     return text.replace(".", ",") if CZECH else text
+
+
+def buffer_label(ms):
+    return f"{seconds(ms)}   ({tr('celkem', 'total')} {seconds(ms + RAOP_EXTRA_MS)})"
 
 
 def run(*args):
@@ -86,6 +103,11 @@ _sonos_names = {}   # ip -> friendly name (looked up in the background)
 _reachable = {}     # (ip, port) -> True/False
 _checking = threading.Lock()
 _last_check = 0.0
+# Output buttons: the one that plays must stand out in any theme (Yaru dark draws a
+# checked button almost like a normal one). Border in the theme's highlight colour + bold.
+OUTPUT_STYLE = ("QPushButton { text-align: left; padding-left: 12px; }"
+                "QPushButton:checked { border: 2px solid palette(highlight); border-radius: 4px;"
+                " font-weight: bold; }")
 CHECK_EVERY = 10    # seconds
 
 
@@ -204,6 +226,16 @@ def read_buffer_ms():
         return None
 
 
+def conf_lacks_clock_pin():
+    """An older config: AirPlay on, but without node.group (Sonos follows any sound card)."""
+    try:
+        with open(CONF) as f:
+            text = f.read()
+    except OSError:
+        return False
+    return bool(LATENCY_RE.search(text)) and "node.group" not in text
+
+
 def write_buffer_ms(ms):
     os.makedirs(os.path.dirname(CONF), exist_ok=True)
     try:
@@ -211,9 +243,10 @@ def write_buffer_ms(ms):
             text = f.read()
     except OSError:
         text = ""
-    if LATENCY_RE.search(text):
+    if LATENCY_RE.search(text) and "node.group" in text:
         text = LATENCY_RE.sub(f"raop.latency.ms = {ms}", text, count=1)
     else:
+        # missing, or from an older version: the whole template, so new settings arrive too
         text = CONF_TEMPLATE % ms
     tmp = CONF + ".tmp"
     with open(tmp, "w") as f:
@@ -229,6 +262,8 @@ AUDIO_UNITS = ["pipewire.socket", "pipewire.service", "pipewire-pulse.socket",
 RESTART_AUDIO = ("systemctl --user reset-failed " + " ".join(AUDIO_UNITS) + " 2>/dev/null; "
                  "systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service")
 VANISH_WINDOW = 90   # s: an output that disappears this soon after being picked is suspicious
+CHECK_EVERY = 10     # s: health checks (find_problem)
+HIDDEN_REFRESH_MS = 10000   # tray mode, drawer closed: slow refresh for tooltip and watch
 
 
 def active(unit, user=False):
@@ -311,6 +346,12 @@ def find_problem():
         return Problem(tr("Výstupy AirPlay (Sonos) nejsou zapnuté.",
                           "AirPlay outputs (Sonos) are not enabled."),
                        tr("Zapnout", "Enable"), ENABLE_AIRPLAY, restarts=True)
+    if conf_lacks_clock_pin():
+        return Problem(tr("Nastavení Sonosu je ze starší verze: Sonos se řídí hodinami zrovna "
+                          "běžící zvukové karty a může zmlknout, když se zapne mikrofon.",
+                          "The Sonos setup is from an older version: the Sonos follows the clock "
+                          "of whichever sound card runs and can go quiet when the mic starts."),
+                       tr("Aktualizovat", "Update"), ENABLE_AIRPLAY, restarts=True)
     if not active("avahi-daemon"):
         return root_problem(
             tr("Neběží avahi-daemon, bez něj se Sonos v síti nenajde.",
@@ -367,7 +408,7 @@ class Window(QWidget):
         self.watch = None           # (sink name, addr, time) of a just-picked Sonos
         self.vanished = None        # set by a background check: Problem
         self.fixing = None          # running fix: "running", or its exit code
-        self.checks = 0
+        self.next_check = 0.0         # monotonic time of the next find_problem()
         self.problem_box = QGroupBox()
         self.problem_box.setStyleSheet("QGroupBox { background: #fff3cd; border: 1px solid #e0c25c;"
                                        " border-radius: 6px; } QLabel { color: #533f03; }")
@@ -422,7 +463,7 @@ class Window(QWidget):
         row = QHBoxLayout()
         self.buffer = QComboBox()
         for ms in BUFFERS_MS:
-            self.buffer.addItem(seconds(ms), ms)
+            self.buffer.addItem(buffer_label(ms), ms)
         self.apply = QPushButton(tr("Použít", "Apply"))
         self.apply.clicked.connect(self.on_apply_buffer)
         self.buffer.currentIndexChanged.connect(self.update_apply)
@@ -445,11 +486,100 @@ class Window(QWidget):
         self.status.setFont(small)
         root.addWidget(self.status)
 
+        self.tray = None          # set by main() in --tray mode
+        self.hidden_at = 0.0
+        self.notified = None      # text of the problem last shown as a notification
         self.load_buffer()
         self.refresh()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(2000)
+
+    # -- drawer (tray mode) --
+    def make_drawer(self, tray):
+        """Frameless window that drops down from the top bar and hides when it loses focus."""
+        self.tray = tray
+        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowStaysOnTopHint)
+        self.setObjectName("drawer")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet("#drawer { border: 1px solid palette(mid); }")
+
+    def toggle_drawer(self):
+        # A click on the tray icon first takes focus away (which hides the drawer), then
+        # arrives here: don't reopen what that same click just closed.
+        if self.isVisible() or time.monotonic() - self.hidden_at < 0.4:
+            self.hide()
+        else:
+            self.open_drawer()
+
+    def open_drawer(self):
+        if self.tray:
+            screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+            geo = screen.availableGeometry()
+            self.adjustSize()
+            self.move(geo.right() - self.width() - 8, geo.top() + 8)
+        else:   # a plain window may be minimised: show() alone leaves it minimised
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _owns(self, w):
+        while w is not None:
+            if w is self:
+                return True
+            w = w.parentWidget()
+        return False
+
+    def _hide_if_unfocused(self):
+        # Not while one of our dialogs is open: it would stay behind on its own and its
+        # answer would land on a hidden window. The next focus change after it closes hides.
+        if QApplication.activeModalWidget() is not None:
+            return
+        if self.isVisible() and not self._owns(QApplication.activeWindow()):
+            self.hide()
+
+    def changeEvent(self, e):
+        # getattr: Qt sends change events while __init__ is still building the window
+        if (getattr(self, "tray", None) and e.type() == QEvent.Type.ActivationChange
+                and not self.isActiveWindow()):
+            QTimer.singleShot(150, self._hide_if_unfocused)   # let a dialog of ours take focus
+        super().changeEvent(e)
+
+    def keyPressEvent(self, e):
+        if self.tray and e.key() == Qt.Key.Key_Escape:
+            self.hide()
+        else:
+            super().keyPressEvent(e)
+
+    def showEvent(self, e):
+        self.refresh()
+        self.timer.start(2000)
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        # No pactl every 2 s while nobody looks. In the tray a slow check stays on, so the
+        # tooltip and the "Sonos stopped responding" watch keep working.
+        if self.tray:
+            self.timer.start(HIDDEN_REFRESH_MS)
+        else:
+            self.timer.stop()
+        self.hidden_at = time.monotonic()
+        super().hideEvent(e)
+
+    def update_tray_tip(self):
+        if not self.tray:
+            return
+        cur = self.current()
+        tip = "OutSound: " + (friendly(cur) if cur else "–")
+        p = self.problem
+        if p:
+            tip += "\n⚠ " + p.text
+            if p.text != self.notified and not self.isVisible():
+                self.tray.showMessage("OutSound", p.text, QSystemTrayIcon.MessageIcon.Warning)
+        self.notified = p.text if p else None    # once per problem, again if it comes back
+        self.tray.setToolTip(tip)
 
     # -- problems --
     def update_problem(self, sinks):
@@ -469,14 +599,14 @@ class Window(QWidget):
             return
         if self.fixing is not None:
             ok, self.fixing = self.fixing == 0, None
-            self.problem, self.problem_until, self.checks = None, 0, 0
+            self.problem, self.problem_until, self.next_check = None, 0, 0.0
             self.status.setText(tr("Opraveno.", "Fixed.") if ok else
                                 tr("Oprava se nepovedla nebo byla zrušena.", "The fix failed or was cancelled."))
-        if self.checks % 5 == 0:     # every 10 s
+        if time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + CHECK_EVERY
             found = find_problem()
             if found or time.monotonic() > self.problem_until:
                 self.problem = found
-        self.checks += 1
         p = self.problem
         self.problem_box.setVisible(p is not None)
         if p:
@@ -500,7 +630,7 @@ class Window(QWidget):
         cmd = p.fix
         if cmd is ENABLE_AIRPLAY:
             try:
-                write_buffer_ms(DEFAULT_BUFFER_MS)
+                write_buffer_ms(read_buffer_ms() or DEFAULT_BUFFER_MS)   # keep the user's buffer
             except OSError as e:
                 QMessageBox.warning(self, tr("Chyba", "Error"), str(e))
                 return
@@ -552,7 +682,7 @@ class Window(QWidget):
                 b = QPushButton()
                 b.setCheckable(True)
                 b.setMinimumHeight(44)
-                b.setStyleSheet("text-align: left; padding-left: 12px;")
+                b.setStyleSheet(OUTPUT_STYLE)
                 b.clicked.connect(lambda _=False, n=s["name"]: self.on_select(n))
                 self.group.addButton(b)
                 self.out_layout.addWidget(b)
@@ -566,6 +696,7 @@ class Window(QWidget):
             b.setChecked(s["name"] == self.default)
             b.setEnabled(is_reachable(s) or s["name"] == self.default)
         self.show_volume()
+        self.update_tray_tip()
 
     def on_search(self):
         if _search["running"]:
@@ -636,7 +767,7 @@ class Window(QWidget):
         ms = self.buffer_ms or DEFAULT_BUFFER_MS
         i = self.buffer.findData(ms)
         if i < 0:
-            self.buffer.addItem(seconds(ms), ms)
+            self.buffer.addItem(buffer_label(ms), ms)
             i = self.buffer.count() - 1
         self.buffer.blockSignals(True)
         self.buffer.setCurrentIndex(i)
@@ -672,12 +803,100 @@ class Window(QWidget):
         self.load_buffer()
 
 
+# Single-instance socket: a full path in the private runtime dir (/run/user/<uid>), not a
+# bare name, which Qt would put in the shared /tmp where another user could take it.
+_RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
+INSTANCE = (os.path.join(_RUNTIME, "outsound.sock") if _RUNTIME and os.path.isdir(_RUNTIME)
+            else f"outsound-{os.getuid()}")
+TRAY_WAIT_S = 10     # at login the panel's tray may come up after us
+
+
+def tell_running_copy():
+    """True if another OutSound runs: it was asked to show itself."""
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE)
+    if not sock.waitForConnected(300):
+        return False
+    sock.write(b"show\n")
+    sock.waitForBytesWritten(300)
+    return True
+
+
+def claim_instance():
+    """The listening server, or None if another copy runs (and was asked to show)."""
+    if tell_running_copy():
+        return None
+    server = QLocalServer()
+    if server.listen(INSTANCE):
+        return server
+    # Taken: a copy that started just now (connect again), or a stale socket after a
+    # crash (nobody answers). Only then remove it: never another copy's live socket.
+    if tell_running_copy():
+        return None
+    QLocalServer.removeServer(INSTANCE)
+    if not server.listen(INSTANCE):
+        print(f"outsound: single-instance socket unavailable: {server.errorString()}",
+              file=sys.stderr)       # still run; a later start may open a second copy
+    return server
+
+
+def setup_tray(app, w):
+    app.setQuitOnLastWindowClosed(False)
+    tray = QSystemTrayIcon(QIcon.fromTheme("audio-speakers-symbolic",
+                                           QIcon.fromTheme("audio-speakers")), app)
+    w.make_drawer(tray)
+    menu = QMenu()
+    # Some trays (GNOME AppIndicator) open this menu on any click: keep "Open" first.
+    open_act = QAction(tr("Otevřít OutSound", "Open OutSound"), menu)
+    open_act.triggered.connect(w.open_drawer)
+    quit_act = QAction(tr("Ukončit", "Quit"), menu)
+    quit_act.triggered.connect(app.quit)
+    menu.addAction(open_act)
+    menu.addSeparator()
+    menu.addAction(quit_act)
+    tray.setContextMenu(menu)
+    w.tray_menu = menu                       # keep a Python reference: the tray doesn't own it
+    tray.activated.connect(lambda reason: w.toggle_drawer()
+                           if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    w.update_tray_tip()
+    tray.show()
+    w.timer.start(HIDDEN_REFRESH_MS)         # drawer closed: slow refresh only
+    if "--show" in sys.argv[1:]:
+        QTimer.singleShot(500, w.open_drawer)   # once the tray icon is placed
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("OutSound")
     app.setDesktopFileName("outsound")
+
+    # One copy: a second start (menu, autostart) only asks the running one to show itself.
+    server = claim_instance()
+    if server is None:
+        return 0
+
     w = Window()
-    w.show()
+    if "--tray" in sys.argv[1:]:
+        w.timer.stop()
+        deadline = time.monotonic() + TRAY_WAIT_S
+
+        def try_tray():
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                setup_tray(app, w)
+            elif time.monotonic() < deadline:
+                QTimer.singleShot(500, try_tray)
+            else:
+                w.show()                     # no tray at all: the plain window
+        try_tray()
+    else:
+        w.show()
+
+    def on_connection():
+        c = server.nextPendingConnection()
+        if c:
+            c.disconnected.connect(c.deleteLater)
+            w.open_drawer()
+    server.newConnection.connect(on_connection)
     return app.exec()
 
 
