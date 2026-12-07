@@ -6,6 +6,9 @@
 #   ./build-module.sh              build for the installed version
 #   ./build-module.sh 1.6.13       build for a given version (git tag)
 #   ./build-module.sh --install    build + copy the module + systemd drop-in
+#   PATCHES="rtp-stream-update-properties-1.0 raop-dacp" ./build-module.sh --install
+#                                  only these patches (space-separated names), e.g. for an
+#                                  older PipeWire (1.0.x) the two fixes don't apply to
 #
 # Sources are cloned to build/pipewire-<version> next to this script. Only the module
 # is compiled, with gcc; meson is not needed. Restarting PipeWire is left to you
@@ -25,19 +28,22 @@ done
 [ -n "$VER" ] || VER=$(pipewire --version | sed -n 's/^Linked with libpipewire //p')
 [ -n "$VER" ] || { echo "cannot tell the installed PipeWire version" >&2; exit 1; }
 
+# want <name>: is this patch selected? Default (PATCHES unset): all three.
+want() { case " ${PATCHES:-raop-retransmit rtp-timestamp-continuity raop-dacp} " in *" $1 "*) return 0 ;; esac; return 1; }
+
 SRC=build/pipewire-$VER
 if [ ! -d "$SRC/.git" ]; then
 	mkdir -p build
 	git -c advice.detachedHead=false clone -q --depth 1 --branch "$VER" https://gitlab.freedesktop.org/pipewire/pipewire.git "$SRC"
 fi
 git -C "$SRC" checkout -q -- .
-if ! git -C "$SRC" apply "$REPO/raop-retransmit.patch"; then
+if want raop-retransmit && ! git -C "$SRC" apply "$REPO/raop-retransmit.patch"; then
 	echo "raop-retransmit.patch does not apply to PipeWire $VER." >&2
 	echo "If $VER already contains upstream commit d56d5fa8 (raop: implement retransmission)," >&2
 	echo "the fix is not needed any more: remove it (see README.md: Odinstalace)." >&2
 	exit 1
 fi
-if ! git -C "$SRC" apply "$REPO/rtp-timestamp-continuity.patch"; then
+if want rtp-timestamp-continuity && ! git -C "$SRC" apply "$REPO/rtp-timestamp-continuity.patch"; then
 	echo "rtp-timestamp-continuity.patch does not apply to PipeWire $VER." >&2
 	echo "If $VER already contains upstream commit 593bfe23 (fix the sender timestamp alignment)," >&2
 	echo "drop the patch from this script." >&2
@@ -45,7 +51,13 @@ if ! git -C "$SRC" apply "$REPO/rtp-timestamp-continuity.patch"; then
 	exit 1
 fi
 
-if ! git -C "$SRC" apply "$REPO/raop-dacp.patch"; then
+# PipeWire 1.0.x lacks rtp_stream_update_properties(), which raop-dacp.patch calls.
+if want rtp-stream-update-properties-1.0 && ! git -C "$SRC" apply "$REPO/rtp-stream-update-properties-1.0.patch"; then
+	echo "rtp-stream-update-properties-1.0.patch does not apply to PipeWire $VER (only for 1.0.x)." >&2
+	git -C "$SRC" checkout -q -- .
+	exit 1
+fi
+if want raop-dacp && ! git -C "$SRC" apply "$REPO/raop-dacp.patch"; then
 	echo "raop-dacp.patch does not apply to PipeWire $VER; update it." >&2
 	git -C "$SRC" checkout -q -- .
 	exit 1
