@@ -22,10 +22,11 @@ import threading
 import time
 import urllib.request
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
-from PyQt6.QtGui import QAction, QCursor, QFont, QGuiApplication, QIcon
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter,
+                         QPalette, QPixmap)
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QGroupBox, QHBoxLayout,
+from PyQt6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QHBoxLayout,
                              QLabel, QMenu, QMessageBox, QPushButton, QSlider, QSystemTrayIcon,
                              QVBoxLayout, QWidget)
 
@@ -55,8 +56,11 @@ context.modules = [
     }
 ]
 """
-BUFFERS_MS = [500, 750, 1000, 1500, 2000, 3000, 4000, 5000]
+# 250 ms is raop-sink's floor (RAOP_LATENCY_MS): a lower setting does nothing.
+BUFFERS_MS = [250, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000]
 # raop-sink adds a fixed 250 ms (RAOP_LATENCY_MS) to the buffer: what you hear is the sum.
+# Measured 2026-12-07 (IKEA Symfonisk, mic vs the laptop's own speakers): 0.25 s -> 0.47-0.51 s,
+# 0.5 s -> 0.73 s. A lower floor (0.1 s, patched module) dropped 7 of 12 clicks: not offered.
 RAOP_EXTRA_MS = 250
 DEFAULT_BUFFER_MS = 3000
 LATENCY_RE = re.compile(r"raop\.latency\.ms\s*=\s*(\d+)")
@@ -103,11 +107,6 @@ _sonos_names = {}   # ip -> friendly name (looked up in the background)
 _reachable = {}     # (ip, port) -> True/False
 _checking = threading.Lock()
 _last_check = 0.0
-# Output buttons: the one that plays must stand out in any theme (Yaru dark draws a
-# checked button almost like a normal one). Border in the theme's highlight colour + bold.
-OUTPUT_STYLE = ("QPushButton { text-align: left; padding-left: 12px; }"
-                "QPushButton:checked { border: 2px solid palette(highlight); border-radius: 4px;"
-                " font-weight: bold; }")
 CHECK_EVERY = 10    # seconds
 
 
@@ -190,18 +189,129 @@ def friendly(sink):
             threading.Thread(target=_lookup_sonos, args=(ip,), daemon=True).start()
         base = _sonos_names.get(ip) or desc
         if not is_reachable(sink):
-            return f"📡  {base}   " + tr("(nedostupný – vypnutý?)", "(unavailable – switched off?)")
-        return f"📡  {base}   " + tr("(přes Wi-Fi)", "(over Wi-Fi)")
+            return f"{base}  ·  " + tr("nedostupný – vypnutý?", "unavailable – switched off?")
+        return f"{base}  ·  Wi-Fi"
     if "Speaker" in name or "speaker" in desc.lower():
-        return "💻  " + tr("Reproduktory počítače", "Computer speakers")
-    m = re.search(r"HDMI(\d+)", name)
+        return tr("Reproduktory počítače", "Computer speakers")
+    m = re.search(r"HDMI(\d+)", name) or re.search(r"HDMI / DisplayPort (\d+)", desc)
     if m:
-        return "🖥  " + tr("Monitor / televize", "Monitor / TV") + f" (HDMI {m.group(1)})"
+        return tr("Monitor / televize", "Monitor / TV") + f" (HDMI {m.group(1)})"
     if "Headphones" in name or "headphone" in desc.lower():
-        return "🎧  " + tr("Sluchátka", "Headphones")
+        return tr("Sluchátka", "Headphones")
     if name.startswith("bluez"):
-        return f"🎧  {desc}   (Bluetooth)"
-    return f"🔈  {desc}"
+        return f"{desc}  ·  Bluetooth"
+    return desc
+
+
+def sink_icon(sink):
+    """Symbolic icon name for an output row."""
+    name, desc = sink["name"], (sink.get("description") or "").lower()
+    if name.startswith("raop_sink."):
+        return "audio-speakers-symbolic"
+    # same order as friendly(): "Speaker + Headphones" is the computer's speakers
+    if "Speaker" in name or "speaker" in desc:
+        return "computer-symbolic"
+    if re.search(r"HDMI\d+", name) or "hdmi" in desc:
+        return "video-display-symbolic"
+    if name.startswith("bluez") or "Headphones" in name or "headphone" in desc:
+        return "audio-headphones-symbolic"
+    return "audio-speakers-symbolic"
+
+
+# ---- look: Ubuntu's Yaru, light or dark, in the user's accent colour ---------------
+
+# Yaru accent colours (Ubuntu 22.04+: Settings > Appearance); gtk-theme is "Yaru[-accent][-dark]".
+YARU_ACCENTS = {"": "#E95420", "bark": "#787859", "sage": "#657B69", "olive": "#4B8501",
+                "viridian": "#03875B", "prussiangreen": "#308280", "blue": "#0073E5",
+                "purple": "#7764D8", "magenta": "#B34CB3", "red": "#DA3450"}
+
+
+def gnome_theme(palette):
+    """(dark, accent colour) from GNOME; outside GNOME/Yaru from Qt's palette."""
+    dark = palette.color(QPalette.ColorRole.Window).lightness() < 128
+    accent = palette.color(QPalette.ColorRole.Highlight).name()
+    theme = run("gsettings", "get", "org.gnome.desktop.interface", "gtk-theme").strip().strip("'")
+    scheme = run("gsettings", "get", "org.gnome.desktop.interface", "color-scheme").strip().strip("'")
+    parts = theme.split("-")
+    if parts[0] == "Yaru":
+        dark = parts[-1] == "dark" or scheme == "prefer-dark"
+        accent = YARU_ACCENTS.get("-".join(x for x in parts[1:] if x != "dark"), accent)
+    elif scheme == "prefer-dark":
+        dark = True
+    return dark, accent
+
+
+def arrow_file(color):
+    """The combo box arrow as a file: a styled QComboBox no longer draws its native one."""
+    folder = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "outsound")
+    path = os.path.join(folder, f"pan-down-{color.lstrip('#')}.png")
+    if not os.path.exists(path):
+        pm = tinted("pan-down-symbolic", color, 16)
+        if pm.isNull():
+            pm = tinted("go-down-symbolic", color, 16)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            pm.save(path)
+        except OSError:
+            return None
+    return path
+
+
+def yaru_style(dark, accent, drawer, arrow=None):
+    o = "255,255,255" if dark else "0,0,0"      # overlays: white on dark, black on light
+    card = (f"border: 1px solid rgba({o},0.12); border-radius: 12px;" if drawer else "border: none;")
+    return f"""
+#card {{ background: palette(window); {card} }}
+QFrame#sep {{ background: rgba({o},0.10); border: none; min-height: 1px; max-height: 1px; }}
+QPushButton#row {{ text-align: left; padding: 9px 12px; border: none; border-radius: 8px;
+                   background: transparent; }}
+QPushButton#row:hover {{ background: rgba({o},0.08); }}
+QPushButton#row:checked {{ background: {accent}; color: #ffffff; font-weight: bold; }}
+QPushButton#row:disabled {{ color: rgba({o},0.45); }}
+QPushButton#flat {{ border: none; border-radius: 8px; padding: 7px; background: transparent; }}
+QPushButton#flat:hover {{ background: rgba({o},0.08); }}
+QPushButton#suggested {{ background: {accent}; color: #ffffff; border: none; border-radius: 6px;
+                         padding: 7px 16px; font-weight: bold; }}
+QPushButton#suggested:disabled {{ background: rgba({o},0.08); color: rgba({o},0.45); }}
+QPushButton#plain {{ background: rgba({o},0.10); border: none; border-radius: 6px; padding: 7px 14px; }}
+QPushButton#plain:hover {{ background: rgba({o},0.16); }}
+QSlider::groove:horizontal {{ height: 4px; background: rgba({o},0.18); border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::sub-page:horizontal:disabled {{ background: rgba({o},0.30); }}
+QSlider::handle:horizontal {{ background: #ffffff; border: 1px solid rgba(0,0,0,0.20);
+                              width: 18px; height: 18px; margin: -7px 0; border-radius: 9px; }}
+QComboBox {{ background: rgba({o},0.08); border: none; border-radius: 6px; padding: 7px 10px; }}
+QComboBox:hover {{ background: rgba({o},0.14); }}
+QComboBox::drop-down {{ background: transparent; border: none; width: 26px; }}
+QComboBox::down-arrow {{ {f"image: url({arrow});" if arrow else ""} width: 12px; height: 12px; }}
+QComboBox QAbstractItemView {{ background: palette(window); border: 1px solid rgba({o},0.12);
+                               selection-background-color: {accent}; selection-color: #ffffff;
+                               outline: none; padding: 4px; }}
+QFrame#problem {{ background: rgba(246,211,45,{0.16 if dark else 0.35}); border-radius: 8px; }}
+QLabel#dim {{ color: rgba({o},0.60); }}
+"""
+
+
+def tinted(name, color, size=18):
+    """A symbolic theme icon in one colour (Qt doesn't recolour symbolic SVGs for dark themes)."""
+    pm = QIcon.fromTheme(name).pixmap(QSize(size, size))
+    if pm.isNull():
+        return pm
+    out = QPixmap(pm.size())
+    out.setDevicePixelRatio(pm.devicePixelRatio())
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.drawPixmap(0, 0, pm)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    p.fillRect(0, 0, out.width(), out.height(), QColor(color))
+    p.end()
+    return out
+
+
+def separator():
+    line = QFrame()
+    line.setObjectName("sep")
+    return line
 
 
 def plugged_in(sink):
@@ -389,10 +499,9 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("OutSound")
         self.setWindowIcon(QIcon.fromTheme("audio-speakers"))
-        self.setMinimumWidth(460)
-        f = self.font()
-        f.setPointSizeF(f.pointSizeF() * 1.25)
-        self.setFont(f)
+        self.setMinimumWidth(420)
+        self.dark, self.accent = gnome_theme(self.palette())
+        self.fg = self.palette().color(QPalette.ColorRole.WindowText).name()
 
         self.sinks = []
         self.default = None
@@ -400,7 +509,16 @@ class Window(QWidget):
         self.user_volume_until = 0  # ignore refreshes right after the user moves the slider
         self.search_pending = False
 
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.card = QFrame()
+        self.card.setObjectName("card")
+        outer.addWidget(self.card)
+        root = QVBoxLayout(self.card)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(6)
+        small = QFont(self.font())
+        small.setPointSizeF(self.font().pointSizeF() * 0.9)
 
         # 0) what is wrong + a button that fixes it (hidden when all is well)
         self.problem = None
@@ -409,82 +527,87 @@ class Window(QWidget):
         self.vanished = None        # set by a background check: Problem
         self.fixing = None          # running fix: "running", or its exit code
         self.next_check = 0.0         # monotonic time of the next find_problem()
-        self.problem_box = QGroupBox()
-        self.problem_box.setStyleSheet("QGroupBox { background: #fff3cd; border: 1px solid #e0c25c;"
-                                       " border-radius: 6px; } QLabel { color: #533f03; }")
+        self.problem_box = QFrame()
+        self.problem_box.setObjectName("problem")
         lay = QHBoxLayout(self.problem_box)
+        lay.setContentsMargins(12, 8, 8, 8)
         self.problem_text = QLabel()
         self.problem_text.setWordWrap(True)
         self.problem_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.problem_fix = QPushButton()
+        self.problem_fix.setObjectName("plain")
         self.problem_fix.clicked.connect(self.on_fix)
         lay.addWidget(self.problem_text, 1)
         lay.addWidget(self.problem_fix)
         self.problem_box.hide()
         root.addWidget(self.problem_box)
 
-        # 1) output
-        box = QGroupBox(tr("Kam má hrát zvuk", "Where to play sound"))
-        box_lay = QVBoxLayout(box)
-        self.out_layout = QVBoxLayout()
-        box_lay.addLayout(self.out_layout)
-        self.search = QPushButton("🔄  " + tr("Hledat zařízení v síti", "Search the network"))
-        self.search.setToolTip(tr("Seznam se obnovuje sám. Tímhle se síť zeptá hned teď.",
-                                   "The list updates by itself. This asks the network right now."))
-        self.search.clicked.connect(self.on_search)
-        box_lay.addWidget(self.search, 0, Qt.AlignmentFlag.AlignRight)
-        self.group = QButtonGroup(self)
-        self.group.setExclusive(True)
-        root.addWidget(box)
-
-        # 2) volume
-        box = QGroupBox(tr("Hlasitost", "Volume"))
-        lay = QHBoxLayout(box)
-        self.mute = QPushButton("🔊")
+        # 1) volume: like the top of GNOME's system menu
+        row = QHBoxLayout()
+        self.mute = QPushButton()
+        self.mute.setObjectName("flat")
         self.mute.setCheckable(True)
+        self.mute.setIconSize(QSize(20, 20))
         self.mute.setToolTip(tr("Ztlumit / zapnout zvuk", "Mute / unmute"))
-        self.mute.setFixedWidth(56)
         self.mute.toggled.connect(self.on_mute)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 100)
         self.slider.setPageStep(5)
+        self.slider.setMinimumHeight(28)
         self.slider.valueChanged.connect(self.on_volume)
         self.vol_label = QLabel("– %")
-        self.vol_label.setMinimumWidth(60)
+        self.vol_label.setMinimumWidth(48)
         self.vol_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(self.mute)
-        lay.addWidget(self.slider, 1)
-        lay.addWidget(self.vol_label)
-        root.addWidget(box)
+        row.addWidget(self.mute)
+        row.addWidget(self.slider, 1)
+        row.addWidget(self.vol_label)
+        root.addLayout(row)
+        root.addWidget(separator())
+
+        # 2) outputs: flat rows, the one that plays filled with the accent colour
+        self.out_layout = QVBoxLayout()
+        self.out_layout.setSpacing(2)
+        root.addLayout(self.out_layout)
+        self.search = QPushButton("  " + tr("Hledat zařízení v síti", "Search the network"))
+        self.search.setObjectName("row")
+        self.search.setIcon(QIcon(tinted("view-refresh-symbolic", self.fg)))
+        self.search.setToolTip(tr("Seznam se obnovuje sám. Tímhle se síť zeptá hned teď.",
+                                   "The list updates by itself. This asks the network right now."))
+        self.search.clicked.connect(self.on_search)
+        root.addWidget(self.search)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        root.addWidget(separator())
 
         # 3) Sonos buffer
-        box = QGroupBox(tr("Zpoždění Sonosu (buffer)", "Sonos delay (buffer)"))
-        lay = QVBoxLayout(box)
         row = QHBoxLayout()
+        row.addWidget(QLabel(tr("Zpoždění Sonosu", "Sonos delay")))
         self.buffer = QComboBox()
         for ms in BUFFERS_MS:
             self.buffer.addItem(buffer_label(ms), ms)
         self.apply = QPushButton(tr("Použít", "Apply"))
+        self.apply.setObjectName("suggested")
         self.apply.clicked.connect(self.on_apply_buffer)
         self.buffer.currentIndexChanged.connect(self.update_apply)
         row.addWidget(self.buffer, 1)
         row.addWidget(self.apply)
-        lay.addLayout(row)
-        hint = QLabel(tr("Delší = méně výpadků při slabé Wi-Fi, ale zvuk začne hrát později.\n"
+        root.addLayout(row)
+        hint = QLabel(tr("Delší = méně výpadků při slabé Wi-Fi, ale zvuk začne hrát později. "
                          "Při změně se zvuk na pár sekund přeruší.",
-                         "Longer = fewer dropouts on weak Wi-Fi, but the sound starts later.\n"
+                         "Longer = fewer dropouts on weak Wi-Fi, but the sound starts later. "
                          "Changing it interrupts the sound for a few seconds."))
+        hint.setObjectName("dim")
         hint.setWordWrap(True)
-        small = QFont(self.font())
-        small.setPointSizeF(self.font().pointSizeF() * 0.8)
         hint.setFont(small)
-        lay.addWidget(hint)
-        root.addWidget(box)
+        root.addWidget(hint)
 
         self.status = QLabel("")
+        self.status.setObjectName("dim")
         self.status.setWordWrap(True)
         self.status.setFont(small)
         root.addWidget(self.status)
+        self.arrow = arrow_file(self.fg)
+        self.setStyleSheet(yaru_style(self.dark, self.accent, drawer=False, arrow=self.arrow))
 
         self.tray = None          # set by main() in --tray mode
         self.hidden_at = 0.0
@@ -501,9 +624,8 @@ class Window(QWidget):
         self.tray = tray
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.WindowStaysOnTopHint)
-        self.setObjectName("drawer")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet("#drawer { border: 1px solid palette(mid); }")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)   # rounded card corners
+        self.setStyleSheet(yaru_style(self.dark, self.accent, drawer=True, arrow=self.arrow))
 
     def toggle_drawer(self):
         # A click on the tray icon first takes focus away (which hides the drawer), then
@@ -680,9 +802,11 @@ class Window(QWidget):
             self.buttons = {}
             for s in sinks:
                 b = QPushButton()
+                b.setObjectName("row")
                 b.setCheckable(True)
-                b.setMinimumHeight(44)
-                b.setStyleSheet(OUTPUT_STYLE)
+                b.setMinimumHeight(40)
+                b.setIcon(self.row_icon(sink_icon(s)))
+                b.setIconSize(QSize(18, 18))
                 b.clicked.connect(lambda _=False, n=s["name"]: self.on_select(n))
                 self.group.addButton(b)
                 self.out_layout.addWidget(b)
@@ -692,7 +816,7 @@ class Window(QWidget):
         self.sinks = sinks
         for s in sinks:
             b = self.buttons[s["name"]]
-            b.setText(friendly(s))
+            b.setText("  " + friendly(s))
             b.setChecked(s["name"] == self.default)
             b.setEnabled(is_reachable(s) or s["name"] == self.default)
         self.show_volume()
@@ -743,7 +867,7 @@ class Window(QWidget):
         self.vol_label.setText(f"{v} %")
         self.mute.blockSignals(True)
         self.mute.setChecked(bool(s.get("mute")))
-        self.mute.setText("🔇" if s.get("mute") else "🔊")
+        self.update_mute_icon(bool(s.get("mute")), v)
         self.mute.blockSignals(False)
 
     def on_volume(self, v):
@@ -759,7 +883,21 @@ class Window(QWidget):
         if s is None:
             return
         run("pactl", "set-sink-mute", s["name"], "1" if on else "0")
-        self.mute.setText("🔇" if on else "🔊")
+        self.update_mute_icon(on, self.slider.value())
+
+    def update_mute_icon(self, muted, v):
+        level = ("muted" if muted or v == 0 else "low" if v < 34 else "medium" if v < 67 else "high")
+        self.mute.setIcon(QIcon(tinted(f"audio-volume-{level}-symbolic", self.fg, 20)))
+
+    def row_icon(self, name):
+        """Icon in the text colour, white on the accent fill when the row is the active one."""
+        icon = QIcon()
+        icon.addPixmap(tinted(name, self.fg), QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(tinted(name, "#ffffff"), QIcon.Mode.Normal, QIcon.State.On)
+        dim = QColor(self.fg)
+        dim.setAlphaF(0.45)
+        icon.addPixmap(tinted(name, dim), QIcon.Mode.Disabled, QIcon.State.Off)
+        return icon
 
     # -- buffer --
     def load_buffer(self):
