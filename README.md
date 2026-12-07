@@ -65,6 +65,142 @@ sudo cp config/wifi-powersave-off.conf /etc/NetworkManager/conf.d/
 sudo systemctl restart NetworkManager
 ```
 
+## GNOME system menu (GNOME 42)
+
+On GNOME, OutSound can sit in the system menu (top right), right under the volume and brightness
+sliders: one row for where the sound plays, one for the Sonos delay. GNOME's own slider then sets
+the volume of the Sonos, so there's no second slider. Picking an output moves what's playing
+along; changing the delay asks first, then restarts the audio. **OutSound Settings**, at the
+bottom of the output list, opens the app for problems and fixes.
+
+```sh
+ln -s "$PWD/gnome-extension/outsound@jbeekink.github.io" ~/.local/share/gnome-shell/extensions/
+# restart GNOME Shell: on X11 Alt+F2, type r, Enter; on Wayland log out and in
+gnome-extensions enable outsound@jbeekink.github.io
+```
+
+With the extension you don't need the tray below. The menu entry can open the plain window
+(`Exec=$HOME/.local/bin/outsound`); without the tray, OutSound's checks (a Sonos that stopped
+answering) only run while its window is open.
+
+Changing the delay restarts PipeWire, which drops every app's sound connection. Browsers come
+back by themselves; Spotify didn't and had to be restarted.
+
+Only GNOME 42 (Ubuntu 22.04): GNOME 45 and later load extensions as ES modules and need a port.
+Tested on Ubuntu 22.04, X11.
+
+## Tray
+
+For desktops without the extension. `outsound --tray` puts a speaker icon in the top bar (or the panel's tray). A click drops the
+window down; it closes when you click elsewhere or press Esc. The icon's menu has **Open
+OutSound** and **Quit** (on GNOME any click shows that menu). While the window is closed,
+OutSound checks every 10 s: the icon's tooltip says where the sound plays, and a problem, say a
+Sonos that stopped answering, shows up once as a notification. Starting OutSound again only
+opens the copy that runs.
+
+The installer doesn't set this up yet. To get the tray from the menu and at login:
+
+```sh
+mkdir -p ~/.local/share/applications ~/.config/autostart
+cat > ~/.local/share/applications/outsound.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=OutSound
+Comment=Where the sound plays (Sonos, speakers), volume and the Sonos buffer
+Exec=$HOME/.local/bin/outsound --tray --show
+Icon=audio-speakers
+Terminal=false
+Categories=AudioVideo;Audio;
+EOF
+# the same at login, without opening the window
+sed -e 's/^Name=.*/Name=OutSound (tray)/' -e 's/ --show$//' \
+    ~/.local/share/applications/outsound.desktop > ~/.config/autostart/outsound.desktop
+```
+
+Running `./install.sh` again puts the menu entry back to the plain window. Tested on GNOME
+(X11) with the AppIndicator extension, Ubuntu's default. On KDE and on Wayland the window may
+open in another place or without focus.
+
+## Ubuntu 22.04
+
+Ubuntu 22.04 comes with PulseAudio and PipeWire 0.3.48. That PipeWire finds the Sonos, but the
+Sonos refuses to play (`403 Forbidden`): it wants `auth_setup`, which PipeWire has from 1.0 on.
+The pipewire-debian PPA has PipeWire 1.0.7 for 22.04. With it the Sonos plays and its buttons
+work, but the two dropout fixes from `fix/` don't apply to 1.0.7, so on weak Wi-Fi a lost packet
+can still mean a pause. `install.sh` is for Arch only, so the steps below are by hand. Ubuntu
+24.04 and newer already play through PipeWire 1.x: start at step 3 there (untested).
+
+**1. PipeWire 1.0.7 from the PPA.** `ppa-purge` comes first, so you can go back.
+
+```sh
+sudo apt install ppa-purge
+sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream
+sudo add-apt-repository ppa:pipewire-debian/wireplumber-upstream
+sudo apt update
+sudo apt install pipewire pipewire-pulse pipewire-alsa wireplumber libspa-0.2-bluetooth \
+    pipewire-audio-client-libraries libpipewire-0.3-dev libspa-0.2-dev   # -dev: for the module
+```
+
+**2. PipeWire instead of PulseAudio.** The sound stops for a few seconds.
+
+```sh
+systemctl --user --now disable pulseaudio.service pulseaudio.socket
+systemctl --user mask pulseaudio.service pulseaudio.socket      # apps can't start it again
+systemctl --user --now disable pipewire-media-session.service
+systemctl --user --now enable pipewire.service pipewire-pulse.service pipewire-pulse.socket wireplumber.service
+pactl info | grep "Server Name"                                 # PulseAudio (on PipeWire 1.0.7)
+```
+
+**3. OutSound,** from the `outsound` folder. The module gets only the buttons patch, plus a small
+backport that 1.0.x needs for it.
+
+```sh
+install -Dm644 config/raop-discover.conf ~/.config/pipewire/pipewire.conf.d/raop-discover.conf
+PATCHES="rtp-stream-update-properties-1.0 raop-dacp" fix/build-module.sh --install
+install -Dm755 app/outsound.py ~/.local/bin/outsound
+install -Dm755 app/outsound-buttons.py ~/.local/bin/outsound-buttons
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/outsound-buttons.service <<EOF
+[Unit]
+Description=Sonos volume buttons during AirPlay (DACP helper)
+After=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u $HOME/.local/bin/outsound-buttons
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now outsound-buttons
+systemctl --user restart pipewire pipewire-pulse wireplumber
+```
+
+Then the menu entry from [Tray](#tray). Optionally, let PipeWire run at 44.1 kHz too, so YouTube
+in Chrome (44.1 kHz) reaches the Sonos (44.1 kHz) without being resampled to 48 kHz and back:
+
+```sh
+printf 'context.properties = {\n    default.clock.allowed-rates = [ 44100 48000 ]\n}\n' \
+    > ~/.config/pipewire/pipewire.conf.d/allowed-rates.conf
+systemctl --user restart pipewire pipewire-pulse wireplumber
+```
+
+The firewall rules above apply as well. Ubuntu often has ufw installed but switched off: check
+with `sudo ufw status`.
+
+**Going back** to PulseAudio and Ubuntu's own packages (not yet tried end to end): first the
+files from [Uninstall](#uninstall), then
+
+```sh
+systemctl --user --now disable pipewire-pulse.service pipewire-pulse.socket wireplumber.service
+systemctl --user unmask pulseaudio.service pulseaudio.socket
+systemctl --user --now enable pulseaudio.service pulseaudio.socket pipewire-media-session.service
+sudo ppa-purge ppa:pipewire-debian/wireplumber-upstream     # back to Ubuntu's versions
+sudo ppa-purge ppa:pipewire-debian/pipewire-upstream
+```
+
 ## What the installer does
 
 It needs no `sudo` and keeps everything in your home folder:
@@ -111,6 +247,11 @@ rm ~/.config/pipewire/pipewire.conf.d/raop-discover.conf            # AirPlay ou
 systemctl --user disable --now outsound-buttons                        # buttons
 rm ~/.config/systemd/user/outsound-buttons.service ~/.local/bin/outsound-buttons
 rm ~/.local/bin/outsound ~/.local/share/applications/outsound.desktop
+rm -f ~/.config/autostart/outsound.desktop                            # tray at login
+gnome-extensions disable outsound@jbeekink.github.io 2>/dev/null       # GNOME system menu
+rm -rf ~/.local/share/gnome-shell/extensions/outsound@jbeekink.github.io   # the link (or a copy)
+rm -f ~/.config/pipewire/pipewire.conf.d/allowed-rates.conf           # 44.1 kHz (Ubuntu steps)
+rm -rf ~/.cache/outsound                                              # the app's drawn arrow
 systemctl --user daemon-reload
 systemctl --user restart pipewire pipewire-pulse wireplumber
 ```
