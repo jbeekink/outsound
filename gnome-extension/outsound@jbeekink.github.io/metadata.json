@@ -1,0 +1,7 @@
+{
+  "uuid": "outsound@jbeekink.github.io",
+  "name": "OutSound",
+  "description": "Pick where the sound plays (Sonos over AirPlay, speakers, HDMI) and the Sonos delay, right under GNOME's volume slider. The OutSound app stays for problems and fixes.",
+  "shell-version": ["42"],
+  "url": "https://github.com/jbeekink/outsound"
+}
